@@ -1,1 +1,13 @@
 PRD.md
+
+# iOS (generated on CI)
+build/
+*.xcodeproj
+xcodebuild.log
+Payload/
+*.ipa
+
+# Python
+__pycache__/
+*.pyc
+.venv/
