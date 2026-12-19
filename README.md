@@ -143,6 +143,26 @@ run.bat --list-effects
 `outfit` and `hooded-cloak` use a clothes-recognition AI (MediaPipe multi-class segmenter, about 16 MB, run with `ai-edge-litert`). The AI runs in the background. Between its updates, **optical flow** tracks how you move every frame, so the colour and the hood stay stuck to you while you move. Face detection for the hood also runs in the background. Each AI run also learns *which colours* are your clothes and which are skin or background, and that is checked on every frame. A hand waved in front of your shirt stays skin-coloured, and a fast-moving sleeve keeps its new colour. This works best when your clothes are a different colour from your skin. Beige, orange or brown clothes fall back to AI + optical flow only. Without it, `hooded-cloak` falls back to drawing plain cloth over the whole body.
 | `art-mosaic`, `art-candy`, `art-udnie`, `art-rain-princess`, `art-pointilism` | **AI painting**: turns the video into a painting. The painting updates about 5–8 times per second; the stream itself stays at 30 fps. |
 
+#### 3D face tracking
+
+The face effects use a **3D face mesh** with 478 points, from the MediaPipe Face Landmarker (Apache-2.0). It's the same kind of tracking video-call AR effects use, and it runs on every frame in about 5 ms. Masks such as `iron-mask`, `hero-mask`, `shades`, `cyber-visor`, `custom-mask`, the `hooded-cloak` hood and `supervillain` are wrapped onto the mesh, so they bend when you turn or tilt your head and move with your mouth. `laser-eyes` and `big-eyes` follow your irises. **`dragon-breath`** breathes fire when you open your mouth wide. The model (about 3.7 MB) downloads on first use. `data/canonical_face.npz` is MediaPipe's canonical face model (Apache-2.0).
+
+#### ⚡ Zeus lightning (`--zeus` or press `z`)
+
+Make a **finger gun** 👉 **with your thumb folded**: index finger straight, the other fingers and the thumb folded. Lightning gathers at your fingertip, and it grows bigger and wilder the longer you charge (full power after about 1.2 s). **Lift your thumb** and the bolt shoots out where your finger points. A longer charge gives a thicker bolt, a bigger explosion and a stronger shake. To shoot again, fold your thumb to recharge, then lift it.
+
+The hand is read in **3D** (real finger shape in centimetres, not just the flat picture), so the finger gun is recognised even when you point straight at the camera, where the finger looks short on screen. Where you point decides the shot:
+- **Sideways / up / down:** the bolt crosses the screen and hits the first object.
+- **At the camera:** the bolt hits *the viewer's screen*, with a burst of lightning and a **cracked-glass** mark that fades after about 3 s.
+- **Away from you, into the room:** the bolt shrinks into the distance in perspective and explodes small, far away. It strikes the **first object in its path** with a flash, sparks, a short screen shake and a glowing scorch mark that fades. If nothing is in the way, it hits the edge of the picture. Zeus works **on top of any effect**, for example `run.bat --effect hooded-cloak --zeus`.
+
+The hand is tracked with the MediaPipe Hand Landmarker (21 points per hand, Apache-2.0, about 7.8 MB, downloaded on first use). Until the model is there, a fast hand throw fires instead.
+
+Tips:
+- Point sideways, away from your face, with your hand fully in view.
+- Keep the iPad still on a stand.
+- The heavy effects (`hooded-cloak`, `supervillain`) make the frame rate drop on a busy PC. If throws are missed, close other apps or use a lighter effect.
+
 #### Your own mask (`custom-mask`)
 
 Put **any mask image you made or are allowed to use** on your face. It follows your head like `iron-mask` does.

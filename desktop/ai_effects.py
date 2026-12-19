@@ -37,6 +37,12 @@ MODELS = {
     "clothes": ("selfie_multiclass_256x256.tflite",
                 "https://storage.googleapis.com/mediapipe-models/image_segmenter/"
                 "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"),
+    "hand": ("hand_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/latest/hand_landmarker.task"),
+    "facemesh": ("face_landmarker.task",
+                 "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+                 "face_landmarker/float16/latest/face_landmarker.task"),
     "mosaic": ("mosaic-9.onnx", f"{_STYLE}/mosaic-9.onnx"),
     "candy": ("candy-9.onnx", f"{_STYLE}/candy-9.onnx"),
     "udnie": ("udnie-9.onnx", f"{_STYLE}/udnie-9.onnx"),
@@ -64,6 +70,8 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "shades":        ("face", "AI: cool sunglasses"),
     "face-pixel":    ("face", "AI: pixelate faces (privacy)"),
     "supervillain":  ("combo", "AI hero: steel mask, glowing eyes and green lightning"),
+    "zeus":          ("zeus", "Finger gun: drop your thumb and lightning shoots! (Z adds it to any effect)"),
+    "dragon-breath": ("hero", "AI 3D: breathe fire when you open your mouth"),
     "custom-mask":   ("hero", "AI: YOUR OWN mask image on your face (--mask file.png)"),
     "custom-power":  ("combo", "AI: your own mask image plus green lightning (--mask file.png)"),
     "outfit":        ("outfit", "AI: changes the colour of the clothes you wear (press K for colour)"),
@@ -302,12 +310,14 @@ class ClothesWorker:
             self.it.invoke()
             logits = self.it.get_tensor(self.out)[0]
             e = np.exp(logits - logits.max(axis=-1, keepdims=True))
-            clothes = (e[:, :, 4] / e.sum(axis=-1)).astype(np.float32)
+            total = e.sum(axis=-1)
+            clothes = (e[:, :, 4] / total).astype(np.float32)
+            skin = ((e[:, :, 2] + e[:, :, 3]) / total).astype(np.float32)   # body + face skin
             clothes = cv2.GaussianBlur(clothes, (5, 5), 0)
             if prev is not None:
                 clothes = cv2.addWeighted(clothes, 0.7, prev, 0.3, 0)
             prev = clothes
-            table = _colour_model(small, clothes)
+            table = _colour_model(small, clothes) + _skin_model(small, skin, clothes)
             with self.cond:
                 self.result = (clothes, ref, table)
 
@@ -339,6 +349,28 @@ def _colour_model(small_bgr: np.ndarray, clothes: np.ndarray):
     ho /= max(1e-6, float(ho.sum()))
     prob = (hc + 1e-5) / (hc + ho + 2e-5)
     return prob.astype(np.float32).ravel(), seen.astype(np.float32).ravel()
+
+
+def _skin_model(small_bgr: np.ndarray, skin: np.ndarray, clothes: np.ndarray):
+    """Skin-vs-clothes colour model: P(skin | colour) comparing only your skin
+    with your clothes (background is ignored, so skin is not drowned out)."""
+    idx = _ab_index(small_bgr).ravel()
+    hs = np.bincount(idx, weights=skin.ravel().astype(np.float64), minlength=BINS * BINS).reshape(BINS, BINS)
+    hc = np.bincount(idx, weights=clothes.ravel().astype(np.float64), minlength=BINS * BINS).reshape(BINS, BINS)
+    hs = cv2.GaussianBlur(hs.astype(np.float32), (3, 3), 0)
+    hc = cv2.GaussianBlur(hc.astype(np.float32), (3, 3), 0)
+    if float(hs.sum()) < 40:          # hardly any skin visible: no opinion
+        z = np.zeros(BINS * BINS, np.float32)
+        return z, z, 1.0
+    seen = np.clip(hs / 8.0, 0, 1)    # colours really seen on your skin
+    # A colour counts as skin when it is typical of your skin (density
+    # compared with the shirt) AND it doesn't also cover a big part of your
+    # shirt (raw pixel counts) - so a skin-coloured shirt is left alone.
+    dense = (hs / float(hs.sum()) + 1e-6) / (hs / float(hs.sum()) + hc / max(1e-6, float(hc.sum())) + 2e-6)
+    raw = (hs + 1e-3) / (hs + hc + 2e-3)
+    prob = np.clip((dense - 0.6) / 0.25, 0, 1) * np.clip((raw - 0.2) / 0.2, 0, 1)
+    threshold = 0.0
+    return prob.astype(np.float32).ravel(), seen.astype(np.float32).ravel(), threshold
 
 
 class FaceWorker:
@@ -454,6 +486,11 @@ def _dye_lut(color) -> np.ndarray:
     return _DYE_LUTS[key]
 
 
+def hero_effects_points(lm: np.ndarray) -> np.ndarray:
+    import face_mesh
+    return face_mesh.anchor_points(lm)
+
+
 def recolor_clothes(img: np.ndarray, prob: np.ndarray, color) -> np.ndarray:
     """Give the clothes a new colour but keep their real light, shadows,
     wrinkles and texture: only the hue changes, the lightness stays.
@@ -467,8 +504,15 @@ def recolor_clothes(img: np.ndarray, prob: np.ndarray, color) -> np.ndarray:
     fx, fy = w / sw, h / sh
     x0, x1 = max(0, int((xs.min() - 2) * fx)), min(w, int((xs.max() + 3) * fx))
     y0, y1 = max(0, int((ys.min() - 2) * fy)), min(h, int((ys.max() + 3) * fy))
-    m_full = cv2.resize(m_small, (w, h), interpolation=cv2.INTER_LINEAR)
-    m = np.ascontiguousarray(m_full[y0:y1, x0:x1])
+    # scale up only the part of the mask that covers the clothes
+    sx0, sx1 = int(x0 / fx), min(sw, int(np.ceil(x1 / fx)) + 1)
+    sy0, sy1 = int(y0 / fy), min(sh, int(np.ceil(y1 / fy)) + 1)
+    part = cv2.resize(m_small[sy0:sy1, sx0:sx1], (int((sx1 - sx0) * fx), int((sy1 - sy0) * fy)),
+                      interpolation=cv2.INTER_LINEAR)
+    ox, oy = x0 - int(sx0 * fx), y0 - int(sy0 * fy)
+    m = np.zeros((y1 - y0, x1 - x0), np.float32)
+    ph, pw = min(part.shape[0] - oy, y1 - y0), min(part.shape[1] - ox, x1 - x0)
+    m[:ph, :pw] = part[oy:oy + ph, ox:ox + pw]
     roi = img[y0:y1, x0:x1]
     lut, target_l = _dye_lut(color)
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
@@ -509,6 +553,13 @@ class EffectEngine:
         self.cloak = hero_effects.HoodedCloak(cloak_color)
         self._clothes: ClothesWorker | None = None
         self._motion = MotionTracker()
+        self._mesh = None
+        self._mesh_error: str | None = None
+        self.zeus_on = False
+        self._zeus = None
+        self._zeus_n = 0
+        self._zeus_face = None
+        self._mesh_fx = hero_effects.MeshEffects()
         self._near_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
         self._face_worker: FaceWorker | None = None
         self._face_seq = 0
@@ -545,11 +596,13 @@ class EffectEngine:
             self.models.ensure("clothes")
         if kind in ("person", "combo", "cloak"):
             self.models.ensure("person")
-        if kind in ("face", "hero", "combo", "cloak"):
+        if kind in ("face", "hero", "combo", "cloak", "zeus"):
             self.models.ensure("face")
-        if kind == "face":
-            self.models.ensure("face")
-        elif kind == "art":
+        if kind == "zeus":
+            self.models.ensure("hand")
+        if kind in ("hero", "combo", "cloak") or name in ("big-eyes", "shades"):
+            self.models.ensure("facemesh")
+        if kind == "art":
             self.models.ensure(name[4:])
 
     def step(self, delta: int) -> str:
@@ -567,7 +620,49 @@ class EffectEngine:
 
     # ----- per frame -----
 
+    # ----- Zeus lightning (works on top of any effect) -----
+
+    def toggle_zeus(self) -> bool:
+        self.zeus_on = not self.zeus_on
+        if self.zeus_on and self._zeus is None:
+            import zeus
+            self._zeus = zeus.ZeusPower(self.log)
+        if self.zeus_on:
+            self.models.ensure("hand")
+        return self.zeus_on
+
+    def _face_box(self, img: np.ndarray):
+        """Where the face is (so turning your head doesn't throw lightning)."""
+        if self._mesh is not None and self._mesh.prev is not None:
+            xy = self._mesh.prev[:468, :2]
+            x0, y0 = xy.min(axis=0)
+            x1, y1 = xy.max(axis=0)
+            return (x0, y0, x1, y1)
+        self._zeus_n += 1
+        face = self._get_face()
+        if face is not None and (self._zeus_n % 4 == 0 or self._zeus_face is None):
+            faces = face.find(img)
+            if len(faces):
+                x, y, fw, fh = faces[int(np.argmax(faces[:, 2] * faces[:, 3]))][:4]
+                self._zeus_face = (x, y, x + fw, y + fh)
+            else:
+                self._zeus_face = None
+        return self._zeus_face
+
     def apply(self, img: np.ndarray) -> np.ndarray:
+        out = self._apply_effect(img)
+        if self.name == "zeus" and self._zeus is None:
+            import zeus
+            self._zeus = zeus.ZeusPower(self.log)
+        z = self._zeus
+        if (self.zeus_on or self.name == "zeus") and z is not None:
+            # switch to the finger-gun trigger as soon as the hand model is there
+            if z.hand is None and not z.hand_failed and self.models.ensure("hand"):
+                z.attach_hand(self.models.path("hand"))
+            out = self._zeus.update(out, self._face_box(img))
+        return out
+
+    def _apply_effect(self, img: np.ndarray) -> np.ndarray:
         if self._capture_at is not None:
             left = self._capture_at - time.monotonic()
             if left <= 0:
@@ -578,7 +673,7 @@ class EffectEngine:
                 return _label(img, f"Capturing background in {math.ceil(left)}... step out of view", big=True)
 
         kind, _ = EFFECTS[self.name]
-        if self.name == "none":
+        if self.name in ("none", "zeus"):
             return img
         if kind == "plain":
             return _PLAIN[self.name](img)
@@ -591,22 +686,52 @@ class EffectEngine:
             face = self._get_face()
             if face is None:
                 return _label(img, self.models.status("face"))
+            mesh = self._get_mesh() if self.name in ("big-eyes", "shades") else None
+            if mesh is not None:
+                lm = mesh.track(img)
+                out = img.copy()
+                if lm is not None:
+                    if self.name == "shades":
+                        self._mesh_fx.draw("shades", out, lm)
+                    else:
+                        self._mesh_big_eyes(out, lm)
+                return out
             return self._face_effect(img, face.find(img))
         if kind == "hero":
             face = self._get_face()
             if face is None:
                 return _label(img, self.models.status("face"))
+            mesh = self._get_mesh()
+            if mesh is not None:
+                lm = mesh.track(img)
+                out = img.copy()
+                if lm is not None:
+                    if self.name == "custom-mask" and self.custom is None:
+                        return _label(out, "No mask image: start with  run.bat --effect custom-mask --mask yourmask.png")
+                    self._mesh_fx.draw(self.name, out, lm, custom=self.custom)
+                return out
+            if self.name == "dragon-breath":
+                return _label(img, self._mesh_status())
             return self._hero(img.copy(), face.find(img))
         if kind == "combo":
             seg, face = self._get_seg(), self._get_face()
             if seg is None or face is None:
                 return _label(img, self.models.status("person" if seg is None else "face"))
+            style = "custom-mask" if self.name == "custom-power" else "iron-mask"
+            mesh = self._get_mesh()
+            if mesh is not None:
+                lm = mesh.track(img)
+                out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3)
+                if lm is not None:
+                    if style == "custom-mask" and self.custom is None:
+                        return _label(out, "No mask image: start with  run.bat --effect custom-power --mask yourmask.png")
+                    self._mesh_fx.draw(style, out, lm, custom=self.custom)
+                return out
             self._frame_n += 1
             if self._frame_n % 2 == 0 or self._last_faces is None:
                 self._last_faces = face.find(img)      # every other frame: keeps 30 fps
             faces = self._last_faces
             out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3)
-            style = "custom-mask" if self.name == "custom-power" else "iron-mask"
             return self._hero(out, faces, style=style)
         if kind == "outfit":
             cw = self._get_clothes()
@@ -628,6 +753,18 @@ class EffectEngine:
                 self._motion.update(img)
             if clothes is None and cw is not None:
                 return _label(img, "Starting clothes AI...")
+            mesh = self._get_mesh()
+            if mesh is not None:
+                lm = mesh.track(img)
+                if clothes is not None:
+                    out = recolor_clothes(img, clothes, self.cloak.color)
+                else:
+                    out = self.cloak.draw(img, self._mask(seg, img), hero_effects_points(lm)) if lm is not None else img.copy()
+                    if lm is not None:
+                        return out
+                if lm is not None:
+                    self._mesh_fx.draw("hood", out, lm, cloak=self.cloak)
+                return out
             # face: found in the background, followed with optical flow every frame
             if self._face_worker is None:
                 self._face_worker = FaceWorker(FaceFinder(self.models.path("face")))
@@ -708,6 +845,31 @@ class EffectEngine:
                 self.log(self._clothes_error)
         return self._clothes
 
+    def _get_mesh(self):
+        """3D face mesh tracker, or None (then the 2D versions are used)."""
+        if self._mesh is None and not self._mesh_error and self.models.ensure("facemesh") \
+                and self.models.ensure("face"):
+            try:
+                import face_mesh
+                self._mesh = face_mesh.FaceMeshTracker(self.models.path("facemesh"),
+                                                       FaceFinder(self.models.path("face")))
+            except ImportError:
+                self._mesh_error = "3D face mesh needs 'ai-edge-litert' (run.bat installs it)"
+                self.log(self._mesh_error)
+            except Exception as e:
+                self._mesh_error = f"3D face mesh failed to start: {e}"
+                self.log(self._mesh_error)
+        return self._mesh
+
+    def _mesh_status(self) -> str:
+        return self._mesh_error or self.models.status("facemesh")
+
+    def _mesh_big_eyes(self, out: np.ndarray, lm: np.ndarray) -> None:
+        import face_mesh as fm
+        for iris, corners in ((fm.R_IRIS, fm.R_EYE_CORNERS), (fm.L_IRIS, fm.L_EYE_CORNERS)):
+            width = float(np.linalg.norm(lm[corners[0], :2] - lm[corners[1], :2]))
+            _bulge(out, float(lm[iris, 0]), float(lm[iris, 1]), width * 0.85, 0.55)
+
     def _clothes_now(self, cw: "ClothesWorker", img: np.ndarray) -> np.ndarray | None:
         """Clothes mask lined up with *this* frame (AI result + optical flow)."""
         g = self._motion.update(img)
@@ -715,7 +877,7 @@ class EffectEngine:
         res = cw.latest()
         if res is None:
             return None
-        prob, ref, (table, seen) = res
+        prob, ref, (table, seen, skin_table, skin_seen, skin_thr) = res
         aligned = self._motion.align(prob, ref)
         if self._motion.cur_bgr is None or aligned.shape != self._motion.cur.shape:
             return aligned
@@ -731,6 +893,11 @@ class EffectEngine:
         is_clothes = np.where(colour > 0.5, conf, 0.0)
         not_clothes = np.where(colour < 0.5, conf, 0.0)
         mixed = np.maximum(aligned * (1.0 - not_clothes), is_clothes)
+        # Your own skin colour (learned from your face, neck and hands): a hand
+        # in front of the shirt is removed straight away.
+        skin_p = skin_table[idx]
+        skin_conf = np.clip(skin_p - skin_thr, 0, 1) * skin_seen[idx]
+        mixed = mixed * (1.0 - skin_conf)
         return (mixed * near).astype(np.float32)
 
     def _clothes_status(self) -> str:
