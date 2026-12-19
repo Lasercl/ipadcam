@@ -17,7 +17,24 @@ import time
 import cv2
 import numpy as np
 
+from ai_effects import EFFECT_ORDER, EFFECTS, EffectEngine
+from filters import PRESET_ORDER, PRESETS, FilterEngine
 from protocol import DEFAULT_PORT, ProtocolError, encode_control, read_frame
+
+try:  # console hotkeys on Windows (work without the preview window)
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows
+    msvcrt = None
+
+HOTKEYS = """Hotkeys (in this console window, or in the preview window):
+  e / r  next / previous EFFECT (cartoon, AI background, AI art...)   x  effect off
+  c      capture the empty room in 3 s (for 'invisible' and 'ghost')
+  , / .  custom mask smaller / bigger     ; / '  custom mask lower / higher
+  k      change the cloak colour (hooded-cloak effect)
+  f / g  next / previous filter    0  filters off      1-9  filter by number
+  b / n  darker / brighter         a / d  cooler / warmer
+  [ / ]  less / more smoothing     - / =  zoom out / in
+  m      mirror on/off             h  show this help   q  quit"""
 
 STALE_AFTER = 2.0       # seconds without frames before showing the waiting screen
 READ_TIMEOUT = 5.0      # socket timeout; no frame within this -> reconnect
@@ -185,7 +202,8 @@ def open_virtual_camera(args):
     except Exception as e:
         log(f"Could not start the virtual camera: {e}")
         log("Hint: install OBS Studio (https://obsproject.com) - you only need to install it, not run it. "
-            "If OBS is open, stop its own 'Virtual Camera' first.")
+            "If OBS is open, stop its own 'Virtual Camera' first. "
+            "Only one run.bat can use the camera at a time: close any other run.bat window.")
         return None
     log(f"Virtual camera started: '{cam.device}' {cam.width}x{cam.height} @ {cam.fps:.0f} fps")
     log("In Zoom / Meet / Teams choose 'OBS Virtual Camera'.")
@@ -207,11 +225,102 @@ def parse_args(argv=None):
     ap.add_argument("--mirror", action="store_true", help="flip the image horizontally")
     ap.add_argument("--preview", action="store_true", help="show an OpenCV preview window")
     ap.add_argument("--no-vcam", action="store_true", help="don't start the virtual camera (preview only)")
+    ap.add_argument("--filter", choices=PRESET_ORDER, default="none",
+                    help="live filter preset: " + ", ".join(PRESET_ORDER))
+    ap.add_argument("--zoom", type=float, default=1.0, help="digital zoom 1.0-3.0")
+    ap.add_argument("--effect", choices=EFFECT_ORDER, default="none",
+                    help="fun / AI effect: " + ", ".join(EFFECT_ORDER))
+    ap.add_argument("--background", default=None, help="image file for the 'bg-replace' effect")
+    ap.add_argument("--list-effects", action="store_true", help="list all effects and exit")
+    ap.add_argument("--cloak-color", choices=["green", "black", "purple", "red", "blue"], default="green",
+                    help="colour for the 'hooded-cloak' effect")
+    ap.add_argument("--mask", default=None, help="your own mask image (PNG with transparency) for 'custom-mask'")
+    ap.add_argument("--mask-scale", type=float, default=1.0, help="custom mask size, e.g. 1.2 = 20%% bigger")
+    ap.add_argument("--mask-up", type=float, default=0.0, help="move the custom mask up (+) or down (-)")
     return ap.parse_args(argv)
+
+
+def handle_key(key: int, engine: FilterEngine, state: dict, effects: EffectEngine | None = None) -> bool:
+    """Apply one hotkey. Returns False when the user wants to quit."""
+    if key < 0:
+        return True
+    ch = chr(key).lower() if key < 256 else ""
+    before = engine.settings
+    if ch in ("q", "\x1b"):
+        return False
+    if effects is not None and ch == "k":
+        log(f"Cloak colour: {effects.cloak.next_color()}")
+        state["dirty"] = True
+        return True
+    if effects is not None and ch in (",", ".", ";", "'"):
+        msg = effects.adjust_mask(scale={",": -0.05, ".": 0.05}.get(ch, 0.0),
+                                  up={";": -0.05, "'": 0.05}.get(ch, 0.0))
+        log(msg or "No custom mask loaded (start with --mask yourmask.png)")
+        state["dirty"] = True
+        return True
+    if effects is not None and ch in ("e", "r", "x", "c"):
+        if ch == "c":
+            effects.capture_background()
+        else:
+            effects.set("none") if ch == "x" else effects.step(+1 if ch == "e" else -1)
+            log(f"Effect: {effects.describe()}")
+        state["dirty"] = True
+        return True
+    elif ch == "f":
+        engine.next_preset(+1)
+    elif ch == "g":
+        engine.next_preset(-1)
+    elif ch == "0":
+        engine.set_preset("none")
+    elif ch.isdigit():
+        i = int(ch)
+        if i < len(PRESET_ORDER):
+            engine.set_preset(PRESET_ORDER[i])
+    elif ch == "b":
+        engine.adjust(brightness=-5)
+    elif ch == "n":
+        engine.adjust(brightness=+5)
+    elif ch == "a":
+        engine.adjust(warmth=-5)
+    elif ch == "d":
+        engine.adjust(warmth=+5)
+    elif ch == "[":
+        engine.adjust(smooth=-1)
+    elif ch == "]":
+        engine.adjust(smooth=+1)
+    elif ch == "-":
+        engine.adjust(zoom=-0.25)
+    elif ch in ("=", "+"):
+        engine.adjust(zoom=+0.25)
+    elif ch == "m":
+        state["mirror"] = not state["mirror"]
+        log(f"Mirror {'on' if state['mirror'] else 'off'}")
+    elif ch == "h":
+        print(HOTKEYS, flush=True)
+    if engine.settings != before:
+        state["dirty"] = True
+        log(f"Filter: {engine.describe()}")
+    elif ch == "m":
+        state["dirty"] = True
+    return True
+
+
+def read_console_key() -> int:
+    if msvcrt is None or not msvcrt.kbhit():
+        return -1
+    ch = msvcrt.getwch()
+    if ch in ("\x00", "\xe0"):  # arrow / function keys: ignore
+        msvcrt.getwch()
+        return -1
+    return ord(ch)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.list_effects:
+        for name in EFFECT_ORDER:
+            print(f"  {name:18s} {EFFECTS[name][1]}")
+        return 0
     args.quality = min(1.0, max(0.1, args.quality))
     log(f"iPadCam receiver: transport={args.transport} port={args.port} output={args.width}x{args.height}@{args.fps}")
 
@@ -225,6 +334,19 @@ def main(argv=None) -> int:
     net = threading.Thread(target=network_loop, args=(args, box, stop), daemon=True)
     net.start()
 
+    engine = FilterEngine(PRESETS[args.filter])
+    if args.zoom != 1.0:
+        engine.adjust(zoom=args.zoom - 1.0)
+    if args.mask and args.effect == "none":
+        args.effect = "custom-mask"
+    effects = EffectEngine(args.effect, background=args.background, log=log,
+                           mask=args.mask, mask_scale=args.mask_scale, mask_up=args.mask_up,
+                           cloak_color=args.cloak_color)
+    state = {"mirror": args.mirror, "dirty": False}
+    log(f"Effect: {effects.describe()}")
+    log(f"Filter: {engine.describe()}")
+    print(HOTKEYS, flush=True)
+
     waiting = make_waiting_frame(args.width, args.height, "Waiting for iPad...")
     period = 1.0 / args.fps
     next_t = time.monotonic()
@@ -234,16 +356,20 @@ def main(argv=None) -> int:
     window = "iPadCam preview (q to quit)"
     try:
         while True:
+            if not handle_key(read_console_key(), engine, state, effects):
+                break
             frame, stamp, seq, connected, status = box.get()
             now = time.monotonic()
             fresh = frame is not None and now - stamp < STALE_AFTER
             if fresh:
-                if seq != last_seq:
-                    out = fit(frame, args.width, args.height)
-                    if args.mirror:
+                if seq != last_seq or state["dirty"]:
+                    out = engine.apply(effects.apply(fit(frame, args.width, args.height)))
+                    if state["mirror"]:
                         out = cv2.flip(out, 1)
+                    if seq != last_seq:
+                        disp_count += 1
                     last_seq = seq
-                    disp_count += 1
+                    state["dirty"] = False
             else:
                 out = waiting
 
@@ -255,12 +381,12 @@ def main(argv=None) -> int:
                     disp_fps = disp_count / (now - disp_t0)
                     disp_count, disp_t0 = 0, now
                 view = out.copy()
-                label = f"{disp_fps:.1f} fps" if fresh else status
-                cv2.putText(view, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 4, cv2.LINE_AA)
-                cv2.putText(view, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2, cv2.LINE_AA)
+                label = f"{disp_fps:.1f} fps  [{effects.name} / {engine.describe()}]" if fresh else status
+                cv2.putText(view, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(view, label, (12, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
                 cv2.imshow(window, view)
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
+                key = cv2.waitKey(1)
+                if key >= 0 and not handle_key(key & 0xFF, engine, state, effects):
                     break
                 if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                     break

@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreImage
+import CoreMedia
 import Foundation
 import ImageIO
 import UIKit
@@ -95,7 +96,7 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 || old.height != newConfig.height || old.fps != newConfig.fps {
                 self.session.beginConfiguration()
                 self.selectInput()
-                self.selectPreset()
+                self.selectFormat()
                 self.session.commitConfiguration()
                 self.applyFrameRate()
                 self.applyRotation()
@@ -135,7 +136,7 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             onError?("No camera available on this device.")
             return
         }
-        selectPreset()
+        selectFormat()
 
         // I3: BGRA, drop late frames, dedicated serial queue.
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
@@ -178,6 +179,54 @@ final class CameraManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         if let active = input?.device.position {
             onPositionChanged?(active)
         }
+    }
+
+    /// Above 30 fps the session presets are usually capped at 30, so pick a
+    /// camera format that supports the requested rate directly. Otherwise
+    /// use the preset closest to the requested size.
+    private func selectFormat() {
+        let fps = Double(max(1, min(60, config.fps)))
+        if fps > 30, let device = input?.device, let format = bestFormat(for: device, fps: fps) {
+            if session.canSetSessionPreset(.inputPriority) {
+                session.sessionPreset = .inputPriority
+            }
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = format
+                device.unlockForConfiguration()
+                return
+            } catch {
+                onError?("Could not select a \(Int(fps)) fps camera mode: \(error.localizedDescription)")
+            }
+        }
+        selectPreset()
+    }
+
+    /// The 16:9 format closest to the requested size that reaches `fps`.
+    private func bestFormat(for device: AVCaptureDevice, fps: Double) -> AVCaptureDevice.Format? {
+        let target = config.width * config.height
+        var best: AVCaptureDevice.Format?
+        var bestScore = Int.max
+        for format in device.formats {
+            let reachesFps = format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= fps - 0.5 }
+            if !reachesFps { continue }
+            let subType = CMFormatDescriptionGetMediaSubType(format.formatDescription)
+            if subType != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                && subType != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                continue
+            }
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            let w = Int(dims.width)
+            let h = Int(dims.height)
+            var score = abs(w * h - target)
+            if w * 9 != h * 16 { score += 100_000_000 }   // strongly prefer 16:9
+            if w * h < target { score += target / 2 }    // prefer not to upscale
+            if score < bestScore {
+                bestScore = score
+                best = format
+            }
+        }
+        return best
     }
 
     /// I2: pick the session preset closest to the requested size.

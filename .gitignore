@@ -11,3 +11,6 @@ Payload/
 __pycache__/
 *.pyc
 .venv/
+
+# AI models (downloaded on first use)
+desktop/models/

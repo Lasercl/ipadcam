@@ -64,10 +64,104 @@ run.bat --preview               show a preview window with fps (press q to close
 run.bat --camera front          start with the front camera
 run.bat --mirror                flip the picture left/right
 run.bat --width 1920 --height 1080 --fps 30
+run.bat --fps 60                smoother motion (the iPad picks a 60 fps camera mode)
 run.bat --quality 0.8           JPEG quality (higher = sharper, more data)
 run.bat --transport tcp         connect to 127.0.0.1:5000 instead of USB (see below)
 run.bat --udid <id>             choose an iPad when several are plugged in
 ```
+
+### Live filters (for streaming)
+
+The receiver can apply filters before the picture reaches Zoom, OBS, TikTok Live Studio and similar apps. Start with a preset:
+
+```
+run.bat --filter beauty
+run.bat --filter cinematic --zoom 1.5
+```
+
+| # | Preset | Look |
+|---|---|---|
+| 0 | `none` | No filter (default) |
+| 1 | `natural` | Slight contrast, colour and sharpness boost |
+| 2 | `beauty` | Skin smoothing, a bit brighter and warmer |
+| 3 | `bright` | For dark rooms |
+| 4 | `vivid` | Strong colours |
+| 5 | `warm` | Orange/golden tone |
+| 6 | `cool` | Blue tone |
+| 7 | `cinematic` | Contrast, muted colours, dark corners |
+| 8 | `vintage` | Sepia, faded, dark corners |
+| 9 | `mono` | Black and white |
+
+**Change filters live** while streaming: click the `run.bat` console window (or the `--preview` window) and press:
+
+| Key | Action |
+|---|---|
+| `f` / `g` | Next / previous preset |
+| `0`–`9` | Pick a preset by number (`0` = off) |
+| `b` / `n` | Darker / brighter |
+| `a` / `d` | Cooler / warmer |
+| `[` / `]` | Less / more skin smoothing |
+| `-` / `=` | Zoom out / in |
+| `m` | Mirror on/off |
+| `h` | Show help |
+| `q` | Quit |
+
+Every preset runs in about 13 ms per frame at 720p or less, so 30 fps is kept.
+
+### Fun & AI effects
+
+Effects come **before** the colour filter, so you can combine them (for example `--effect bg-blur --filter beauty`). Everything runs **on your laptop**: no cloud, no account. The AI models download once, the first time you pick an effect (0.2–7 MB each, into `desktop\models\`).
+
+```
+run.bat --effect cartoon
+run.bat --effect bg-replace --background C:\path\to\beach.jpg
+run.bat --list-effects
+```
+
+| Effect | What it does |
+|---|---|
+| `cartoon`, `sketch`, `pixel` | Comic, pencil drawing, 8-bit pixel art |
+| `thermal`, `nightvision` | Thermal camera, night-vision goggles |
+| `glitch`, `neon-edges` | Glitchy RGB split, glowing rainbow outlines |
+| `bg-blur` | **AI**: blurs the room behind you |
+| `bg-colorpop` | **AI**: you stay in colour, the room goes black & white |
+| `bg-replace` | **AI**: new background (your image with `--background`, or a built-in studio look) |
+| `neon-aura` | **AI**: a colour-changing glow around your body |
+| `invisible` | **AI**: you vanish! Press `c`, step out of view for 3 seconds, then walk back in |
+| `ghost` | **AI**: like `invisible`, but you stay faintly see-through |
+| `big-eyes`, `shades` | **AI face**: huge cartoon eyes, cool sunglasses |
+| `face-pixel` | **AI face**: pixelates faces (privacy) |
+| `supervillain` | **AI hero**: steel battle mask with glowing red eyes, plus green lightning around your body |
+| `iron-mask` | **AI hero**: just the steel mask (it turns with your head) |
+| `laser-eyes` | **AI hero**: glowing laser eyes with lens flares |
+| `cyber-visor` | **AI hero**: glowing cyber visor with a scanning HUD |
+| `hero-mask` | **AI hero**: red vigilante eye mask |
+| `power-aura` | **AI hero**: crackling blue lightning around your body |
+| `outfit` | **AI**: changes the colour of the clothes you're wearing. Wrinkles, shadows, zips and prints stay real, and skin, face and hair are untouched. Press `k` to change colour |
+| `hooded-cloak` | **AI**: your real clothes are dyed into a robe and a hood goes over your head. Green by default; `--cloak-color green\|white\|gold\|black\|purple\|red\|blue`, or press `k` live |
+
+`outfit` and `hooded-cloak` use a clothes-recognition AI (MediaPipe multi-class segmenter, about 16 MB, run with `ai-edge-litert`). The AI runs in the background. Between its updates, **optical flow** tracks how you move every frame, so the colour and the hood stay stuck to you while you move. Face detection for the hood also runs in the background. Each AI run also learns *which colours* are your clothes and which are skin or background, and that is checked on every frame. A hand waved in front of your shirt stays skin-coloured, and a fast-moving sleeve keeps its new colour. This works best when your clothes are a different colour from your skin. Beige, orange or brown clothes fall back to AI + optical flow only. Without it, `hooded-cloak` falls back to drawing plain cloth over the whole body.
+| `art-mosaic`, `art-candy`, `art-udnie`, `art-rain-princess`, `art-pointilism` | **AI painting**: turns the video into a painting. The painting updates about 5–8 times per second; the stream itself stays at 30 fps. |
+
+#### Your own mask (`custom-mask`)
+
+Put **any mask image you made or are allowed to use** on your face. It follows your head like `iron-mask` does.
+
+```
+run.bat --mask C:\path\to\mymask.png                       (same as --effect custom-mask)
+run.bat --effect custom-power --mask C:\path\to\mymask.png (your mask + green lightning)
+run.bat --mask mymask.png --mask-scale 1.2 --mask-up 0.1   (20% bigger, a bit higher)
+```
+
+For the best fit:
+- Use a **PNG with a transparent background**. With JPG, white is treated as see-through.
+- Use a **front view**, and crop it close to the mask.
+- Place the eyes at about **42% of the height**, and **1/3 and 2/3 of the width**.
+- Fine-tune live with `,` / `.` (smaller / bigger) and `;` / `'` (lower / higher). The console shows the values to reuse with `--mask-scale` / `--mask-up`.
+
+Live keys for effects: `e` / `r` next / previous effect, `x` effect off, `c` capture the empty room (for `invisible` and `ghost`).
+
+Tips: for `invisible` and `ghost`, keep the iPad perfectly still on a stand. The AI background effects work best with good light and a plain background.
 
 ## 5. Every 7 days
 
