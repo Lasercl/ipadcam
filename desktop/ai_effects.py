@@ -70,7 +70,8 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "shades":        ("face", "AI: cool sunglasses"),
     "face-pixel":    ("face", "AI: pixelate faces (privacy)"),
     "supervillain":  ("combo", "AI hero: steel mask, glowing eyes and green lightning"),
-    "zeus":          ("zeus", "Finger gun: drop your thumb and lightning shoots! (Z adds it to any effect)"),
+    "zeus":          ("zeus", "Finger gun: thumb folded = charge, lift thumb = lightning! (Z adds it to any effect)"),
+    "magic-orb":     ("zeus", "Open hand = green orb, 4 fingers = throw, fist = hit the camera (O adds it)"),
     "dragon-breath": ("hero", "AI 3D: breathe fire when you open your mouth"),
     "custom-mask":   ("hero", "AI: YOUR OWN mask image on your face (--mask file.png)"),
     "custom-power":  ("combo", "AI: your own mask image plus green lightning (--mask file.png)"),
@@ -486,6 +487,11 @@ def _dye_lut(color) -> np.ndarray:
     return _DYE_LUTS[key]
 
 
+def zeus_mod_unset():
+    import zeus
+    return zeus.UNSET
+
+
 def hero_effects_points(lm: np.ndarray) -> np.ndarray:
     import face_mesh
     return face_mesh.anchor_points(lm)
@@ -556,6 +562,13 @@ class EffectEngine:
         self._mesh = None
         self._mesh_error: str | None = None
         self.zeus_on = False
+        self.orb_on = False
+        self._orb = None
+        self._hand = None
+        self._hand_failed = False
+        self.zeus_clear_hand = False      # keep other effects' lightning off the Zeus hand (look only)
+        self._pool = None
+        self.zeus_debug: str | None = None
         self._zeus = None
         self._zeus_n = 0
         self._zeus_face = None
@@ -599,7 +612,7 @@ class EffectEngine:
         if kind in ("face", "hero", "combo", "cloak", "zeus"):
             self.models.ensure("face")
         if kind == "zeus":
-            self.models.ensure("hand")
+            self.models.ensure("hand")       # zeus and magic-orb
         if kind in ("hero", "combo", "cloak") or name in ("big-eyes", "shades"):
             self.models.ensure("facemesh")
         if kind == "art":
@@ -626,10 +639,27 @@ class EffectEngine:
         self.zeus_on = not self.zeus_on
         if self.zeus_on and self._zeus is None:
             import zeus
-            self._zeus = zeus.ZeusPower(self.log)
+            self._zeus = zeus.ZeusPower(self.log, debug_path=self.zeus_debug)
         if self.zeus_on:
             self.models.ensure("hand")
         return self.zeus_on
+
+    def _zeus_hand_box(self, img: np.ndarray):
+        """Outline of the Zeus hand (kept free of other effects' lightning) -
+        only while the finger gun is active, and only the hand itself."""
+        z = self._zeus
+        if not self.zeus_clear_hand:      # off by default: Zeus reads the clean camera anyway
+            return None
+        if not (self.zeus_on or self.name == "zeus") or z is None or z.hand is None:
+            return None
+        lm = z.hand.prev
+        if lm is None or not getattr(z, "gun_on", False):
+            return None
+        hull = cv2.convexHull(lm[:, :2].astype(np.float32)).reshape(-1, 2)
+        h, w = img.shape[:2]
+        if cv2.contourArea(hull) > w * h * 0.25:            # hand right at the lens: leave the aura alone
+            return None
+        return hull
 
     def _face_box(self, img: np.ndarray):
         """Where the face is (so turning your head doesn't throw lightning)."""
@@ -649,17 +679,56 @@ class EffectEngine:
                 self._zeus_face = None
         return self._zeus_face
 
+    def toggle_orb(self) -> bool:
+        self.orb_on = not self.orb_on
+        if self.orb_on:
+            self.models.ensure("hand")
+        return self.orb_on
+
+    def _shared_hand(self):
+        """One hand tracker for all hand powers (Zeus, magic orb)."""
+        if self._hand is None and not self._hand_failed and self.models.ensure("hand"):
+            try:
+                import hand_tracker
+                self._hand = hand_tracker.HandTracker(self.models.path("hand"))
+            except Exception as e:
+                self._hand_failed = True
+                self.log(f"Hand tracking unavailable: {e}")
+        return self._hand
+
     def apply(self, img: np.ndarray) -> np.ndarray:
-        out = self._apply_effect(img)
-        if self.name == "zeus" and self._zeus is None:
+        zeus_active = self.zeus_on or self.name == "zeus"
+        orb_active = self.orb_on or self.name == "magic-orb"
+        if zeus_active and self._zeus is None:
             import zeus
-            self._zeus = zeus.ZeusPower(self.log)
-        z = self._zeus
-        if (self.zeus_on or self.name == "zeus") and z is not None:
-            # switch to the finger-gun trigger as soon as the hand model is there
-            if z.hand is None and not z.hand_failed and self.models.ensure("hand"):
-                z.attach_hand(self.models.path("hand"))
-            out = self._zeus.update(out, self._face_box(img))
+            self._zeus = zeus.ZeusPower(self.log, debug_path=self.zeus_debug)
+        if orb_active and self._orb is None:
+            import magic
+            self._orb = magic.MagicOrb(self.log)
+            self.log("Magic orb: open hand = grow it, fold your thumb in (4 fingers) = throw, fist = hit the camera!")
+        hand = self._shared_hand() if (zeus_active or orb_active) else None
+        if hand is not None:
+            if zeus_active and self._zeus.hand is not hand:
+                self._zeus.hand = hand
+                self.log("Zeus: finger gun with thumb folded = charge, lift your thumb = SHOOT!")
+            if orb_active:
+                self._orb.hand = hand
+        hand_job = None
+        if hand is not None:
+            # multitasking: read the hand from the CLEAN camera picture on a
+            # second CPU core while this core puts the effect on the picture
+            if self._pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hand")
+            hand_job = self._pool.submit(hand.track, img)
+        out = self._apply_effect(img)
+        lm = hand_job.result() if hand_job is not None else None
+        # same frame on both paths, so the hand position copies straight over
+        if zeus_active:
+            out = self._zeus.update(out, self._face_box(img), source=img,
+                                    hand_lm=lm if hand is not None else zeus_mod_unset())
+        if orb_active:
+            out = self._orb.update(out, source=img, hand_lm=lm)
         return out
 
     def _apply_effect(self, img: np.ndarray) -> np.ndarray:
@@ -673,7 +742,7 @@ class EffectEngine:
                 return _label(img, f"Capturing background in {math.ceil(left)}... step out of view", big=True)
 
         kind, _ = EFFECTS[self.name]
-        if self.name in ("none", "zeus"):
+        if self.name in ("none", "zeus", "magic-orb"):
             return img
         if kind == "plain":
             return _PLAIN[self.name](img)
@@ -721,7 +790,7 @@ class EffectEngine:
             mesh = self._get_mesh()
             if mesh is not None:
                 lm = mesh.track(img)
-                out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3)
+                out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3, exclude=self._zeus_hand_box(img))
                 if lm is not None:
                     if style == "custom-mask" and self.custom is None:
                         return _label(out, "No mask image: start with  run.bat --effect custom-power --mask yourmask.png")
@@ -731,7 +800,7 @@ class EffectEngine:
             if self._frame_n % 2 == 0 or self._last_faces is None:
                 self._last_faces = face.find(img)      # every other frame: keeps 30 fps
             faces = self._last_faces
-            out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3)
+            out = hero_effects.power_aura(img, self._mask(seg, img), color=(60, 255, 90), darken=0.3, exclude=self._zeus_hand_box(img))
             return self._hero(out, faces, style=style)
         if kind == "outfit":
             cw = self._get_clothes()

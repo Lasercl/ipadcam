@@ -58,11 +58,16 @@ class HandTracker:
         self.lm_xyz = by_name["Identity"]          # 21 x (x, y, z) in crop pixels
         self.lm_flag = by_name.get("Identity_1")   # hand presence
         self.lm_world = by_name.get("Identity_3")  # 21 x 3 in metres (real hand shape)
+        self.lm_hand = by_name.get("Identity_2")   # which hand (left/right score)
         self.anchors = _anchors()
         self.prev: np.ndarray | None = None       # 21 x 3 landmarks in image pixels
         self.world: np.ndarray | None = None      # 21 x 3 metres, x right / y down / z away
+        self.handedness = 1.0                     # model's left/right score (decides the palm side)
         self.misses = 0
-        self.view = 0                             # which view the palm detector looks at next
+        self.held = 0
+        self.last_roi = None
+        self.view = 0
+        self.last_flag = 0.0                             # which view the palm detector looks at next
 
     # ---------------------------------------------------------------- detect
 
@@ -109,18 +114,28 @@ class HandTracker:
         return c, size * 2.6, angle
 
     def _roi_from_landmarks(self, lm: np.ndarray):
-        pts = lm[:, :2]
+        """Next frame's crop, built from the PALM (wrist + finger bases) the same
+        way as from a palm detection. Using the palm - not every landmark - keeps
+        the crop from creeping along with small errors at the wrist/fingertips."""
+        palm = lm[[0, 5, 9, 13, 17], :2]
         angle = math.atan2(lm[9, 1] - lm[0, 1], lm[9, 0] - lm[0, 0]) + math.pi / 2
         ca, sa = math.cos(-angle), math.sin(-angle)
-        rot = pts @ np.float32([[ca, sa], [-sa, ca]])         # rotate so the hand is upright
+        rot = palm @ np.float32([[ca, sa], [-sa, ca]])        # turn so the hand points up
         lo, hi = rot.min(axis=0), rot.max(axis=0)
-        c_rot = (lo + hi) / 2
-        size = float(max(hi - lo)) * 2.0
-        inv = np.float32([[ca, -sa], [sa, ca]])
-        c = c_rot @ inv
+        size = float(max(hi - lo))
+        c = ((lo + hi) / 2) @ np.float32([[ca, -sa], [sa, ca]])
         up = np.float32([math.sin(angle), -math.cos(angle)])
-        c = c + up * (0.1 * size)
-        return c, size, angle
+        c = c + up * (self.ROI_SHIFT * size)                  # towards the fingers
+        roi = (c, size * 2.6, angle)
+        # sticky crop: while the hand barely moves, keep the previous crop so
+        # small estimation errors can't add up and make the crop creep away
+        if self.last_roi is not None:
+            pc, psize, pang = self.last_roi
+            if (float(np.linalg.norm(c - pc)) < 0.08 * psize and abs(roi[1] / psize - 1) < 0.12
+                    and abs(math.atan2(math.sin(angle - pang), math.cos(angle - pang))) < math.radians(10)):
+                return self.last_roi
+        self.last_roi = roi
+        return roi
 
     # --------------------------------------------------------------- landmarks
 
@@ -138,6 +153,7 @@ class HandTracker:
         flag = float(self.lm.get_tensor(self.lm_flag).ravel()[0]) if self.lm_flag is not None else 1.0
         if flag < 0 or flag > 1:
             flag = float(_sigmoid(flag))
+        self.last_flag = flag
         inv = cv2.invertAffineTransform(m)
         lm[:, :2] = cv2.transform(lm[None, :, :2], inv)[0]
         lm[:, 2] /= s
@@ -149,31 +165,42 @@ class HandTracker:
             x, y = world[:, 0].copy(), world[:, 1].copy()
             world[:, 0], world[:, 1] = ca * x - sa * y, sa * x + ca * y
         self._last_world = world
+        self._last_hand = float(self.lm.get_tensor(self.lm_hand).ravel()[0]) if self.lm_hand is not None else 1.0
         return lm, flag
+
+    HOLD_FRAMES = 4      # keep a tracked hand this many frames when the model hesitates
+    ROI_SHIFT = 0.3      # crop centre: this many palm-sizes from the palm towards the fingers
 
     def track(self, img: np.ndarray) -> np.ndarray | None:
         """21 x 3 landmarks (image pixels) of one hand, or None."""
         lm = None
         if self.prev is not None:
             lm, flag = self._landmarks(img, self._roi_from_landmarks(self.prev))
-            if flag < 0.5:
+            # a hand we are already following may look unsure for a moment
+            # (fingers hiding each other when pointing at the camera)
+            if flag < 0.25:
                 lm = None
+        if lm is None and self.prev is not None and self.held < self.HOLD_FRAMES:
+            self.held += 1                  # hold the last position, keep trying from there
+            return self.prev
         if lm is None:
             # no hand yet: look for one every 2nd frame (the palm detector is the slow part)
             self.misses += 1
+            self.prev = self.world = None
+            self.last_roi = None
             if self.misses % 2 != 1:
-                self.prev = None
                 return None
             roi = self._detect_palm(img)
             if roi is not None:
                 lm, flag = self._landmarks(img, roi)
-                if flag < 0.5:
+                if flag < 0.4:
                     lm = None
         if lm is None:
-            self.prev = self.world = None
             return None
         self.world = self._last_world
+        self.handedness = self._last_hand
         self.misses = 0
+        self.held = 0
         if self.prev is not None:                              # light smoothing
             hand = max(1.0, float(np.linalg.norm(lm[0, :2] - lm[9, :2])))
             move = float(np.abs(lm[:, :2] - self.prev[:, :2]).mean()) / hand
@@ -216,6 +243,9 @@ def finger_gun(lm: np.ndarray):
 
 # ------------------------------------------------------------- 3D gestures
 
+THUMB_UP = 0.45      # thumb counts as lifted above this ...
+THUMB_DOWN = 0.33    # ... and as folded again below this (gap = no flicker)
+
 def _cos(a, b) -> float:
     return float(np.dot(a, b)) / max(1e-9, float(np.linalg.norm(a) * np.linalg.norm(b)))
 
@@ -229,7 +259,7 @@ def finger_gun_3d(lm: np.ndarray, world: np.ndarray | None):
     'side' | 'camera' (pointing at the viewer) | 'away' (into the room)."""
     if world is None:
         gun, thumb_up, tip, d = finger_gun(lm)
-        return {"gun": gun, "thumb_up": thumb_up, "tip": tip, "dir2d": d,
+        return {"gun": gun, "thumb_up": thumb_up, "thumb": 0.6 if thumb_up else 0.2, "tip": tip, "dir2d": d,
                 "dir3d": np.float32([d[0], d[1], 0]), "facing": "side"}
     w = world
     wrist = w[0]
@@ -240,10 +270,29 @@ def finger_gun_3d(lm: np.ndarray, world: np.ndarray | None):
     def folded(m, p, t):
         return np.linalg.norm(w[t] - wrist) < np.linalg.norm(w[p] - wrist) * 1.05
 
-    index = straight(5, 6, 7, 8)
-    others = folded(9, 10, 12) and folded(13, 14, 16) and folded(17, 18, 20)
+    # index straight: joints in a line, or tip nearly as far from the base as
+    # the finger is long (more robust when the finger points at the camera)
+    length = sum(float(np.linalg.norm(w[b] - w[a])) for a, b in ((5, 6), (6, 7), (7, 8)))
+    reach = float(np.linalg.norm(w[8] - w[5])) / max(1e-6, length)
+    index = straight(5, 6, 7, 8) or reach > 0.88
+    fingers = ((9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
+    folds = [folded(m, p, t) for m, p, _, t in fingers]
+
+    def extended(m, p, dd, t):
+        length_f = sum(float(np.linalg.norm(w[b] - w[a])) for a, b in ((m, p), (p, dd), (dd, t)))
+        return straight(m, p, dd, t) or float(np.linalg.norm(w[t] - w[m])) / max(1e-6, length_f) > 0.88
+
+    # fingers hidden behind the index (pointing at the camera) are guessed
+    # badly: with a clearly straight index, 2 of 3 folded is enough - as long
+    # as the third one is not clearly straight either (that would be a "peace")
+    unsure_ok = all(f or not extended(*fingers[i]) for i, f in enumerate(folds))
+    others = all(folds) or (reach > 0.92 and sum(folds) >= 2 and unsure_ok)
     palm = max(1e-6, float(np.linalg.norm(w[0] - w[5])))
-    thumb_up = float(np.linalg.norm(w[4] - w[5])) > palm * 0.55
+    # thumb openness: how far the thumb tip is from the index base/joint and the
+    # middle finger (folded over the fingers ~0.25, lifted ~0.6) - in 3D, so it
+    # doesn't matter which way the hand is turned
+    thumb = min(float(np.linalg.norm(w[4] - w[k])) for k in (5, 6, 10)) / palm
+    thumb_up = thumb > THUMB_UP
 
     d3 = w[8] - w[5]
     d3 = (d3 / max(1e-9, float(np.linalg.norm(d3)))).astype(np.float32)
@@ -261,5 +310,18 @@ def finger_gun_3d(lm: np.ndarray, world: np.ndarray | None):
         facing = "camera"
     elif short < 0.6 and d3[2] > 0.3:
         facing = "away"
-    return {"gun": bool(index and others), "thumb_up": bool(thumb_up), "tip": lm[8, :2].astype(np.float32),
-            "dir2d": d2, "dir3d": d3, "facing": facing}
+    return {"gun": bool(index and others), "thumb_up": bool(thumb_up), "thumb": thumb,
+            "tip": lm[8, :2].astype(np.float32), "dir2d": d2, "dir3d": d3, "facing": facing,
+            "debug": {"index": bool(index), "reach": round(reach, 2), "folds": folds,
+                      "short": round(short, 2), "z": round(float(d3[2]), 2),
+                      "hand_px": int(np.linalg.norm(lm[0, :2] - lm[9, :2]))}}
+
+
+def palm_normal(world: np.ndarray, handedness: float) -> np.ndarray:
+    """Unit vector straight out of the palm (the side you'd catch a ball with),
+    x right / y down / z away from the camera. The cross product's sign flips
+    between left and right hands, so the model's handedness score decides it
+    (calibrated on photos with the palm or the back towards the camera)."""
+    n = np.cross(world[5] - world[0], world[17] - world[0])
+    n = n / max(1e-9, float(np.linalg.norm(n)))
+    return (n if handedness > 0.5 else -n).astype(np.float32)

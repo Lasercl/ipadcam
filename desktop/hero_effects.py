@@ -257,12 +257,20 @@ def laser_eyes(img: np.ndarray, pts: np.ndarray) -> None:
         cv2.circle(img, (int(ex), int(ey)), max(2, int(eye_d * 0.07)), (230, 240, 255), -1, cv2.LINE_AA)
 
 
-def power_aura(img: np.ndarray, mask: np.ndarray, color=(255, 170, 60), darken: float = 0.35) -> np.ndarray:
-    """Lightning crackling around the body. `mask` is the soft person mask (0..1)."""
+def power_aura(img: np.ndarray, mask: np.ndarray, color=(255, 170, 60), darken: float = 0.35,
+               exclude=None) -> np.ndarray:
+    """Lightning crackling around the body. `mask` is the soft person mask (0..1).
+    `exclude` = outline points (N x 2, image pixels): no aura on that shape
+    (e.g. the hand shooting Zeus bolts)."""
     h, w = img.shape[:2]
     s = 4
     small = (cv2.resize(mask, (w // s, h // s)) > 0.5).astype(np.uint8)
     contours, _ = cv2.findContours(small, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hand_m = None
+    if exclude is not None and len(exclude) >= 3:
+        hand_m = np.zeros_like(small)
+        cv2.fillConvexPoly(hand_m, np.round(np.asarray(exclude) / s).astype(np.int32), 1)
+        hand_m = cv2.dilate(hand_m, np.ones((5, 5), np.uint8))   # a little margin around the fingers
     m = mask if mask.dtype == np.float32 else mask.astype(np.float32)
     bg = cv2.add(cv2.multiply(img, (darken, darken, darken, 0)),
                  (color[0] * 0.12, color[1] * 0.12, color[2] * 0.12, 0))
@@ -275,6 +283,12 @@ def power_aura(img: np.ndarray, mask: np.ndarray, color=(255, 170, 60), darken: 
     centre = cnt.mean(axis=0)
     rng = np.random.default_rng()
     bolts = np.zeros((h // 2, w // 2, 3), np.uint8)
+    if hand_m is not None:
+        ix = np.clip((cnt[:, 0] / s).astype(int), 0, hand_m.shape[1] - 1)
+        iy = np.clip((cnt[:, 1] / s).astype(int), 0, hand_m.shape[0] - 1)
+        cnt = cnt[hand_m[iy, ix] == 0]                          # no bolts out of the Zeus hand
+        if len(cnt) < 10:
+            return out
     for idx in rng.choice(len(cnt), size=min(14, len(cnt)), replace=False):
         p = cnt[idx]
         d = p - centre
@@ -289,6 +303,8 @@ def power_aura(img: np.ndarray, mask: np.ndarray, color=(255, 170, 60), darken: 
         cv2.polylines(bolts, [poly], False, (255, 255, 255), 1, cv2.LINE_AA)
     # glowing body outline
     edge = cv2.morphologyEx(small * 255, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    if hand_m is not None:
+        edge[hand_m > 0] = 0                                    # no glow rim on the Zeus hand
     edge = cv2.resize(edge, (w // 2, h // 2))
     rim = cv2.merge([cv2.multiply(edge, c / 255.0) for c in color])
     q = cv2.resize(cv2.add(bolts, rim), (w // 4, h // 4), interpolation=cv2.INTER_AREA)

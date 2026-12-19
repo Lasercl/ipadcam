@@ -158,10 +158,22 @@ The hand is read in **3D** (real finger shape in centimetres, not just the flat 
 
 The hand is tracked with the MediaPipe Hand Landmarker (21 points per hand, Apache-2.0, about 7.8 MB, downloaded on first use). Until the model is there, a fast hand throw fires instead.
 
+If the finger gun is sometimes not recognised, run `run.bat --effect zeus --zeus-debug`. It writes per-frame measurements (numbers only, no images) to `desktop\zeus_debug.log`, which show whether the hand was lost or which finger was misread.
+
 Tips:
 - Point sideways, away from your face, with your hand fully in view.
 - Keep the iPad still on a stand.
 - The heavy effects (`hooded-cloak`, `supervillain`) make the frame rate drop on a busy PC. If throws are missed, close other apps or use a lighter effect.
+
+#### 🟢 Magic orb (`--orb`, press `o`, or `--effect magic-orb`)
+
+- **Open your hand** with all five fingers straight: a green energy orb forms in front of your palm and grows while you hold it (up to about the size of your palm), with swirls and orbiting sparkles.
+- **Fold your thumb into your palm** (four fingers stay straight): the orb is thrown **the way your palm faces**, read in 3D:
+  - **Palm sideways, up or down:** the orb flies that way, leaving a trail, and explodes on the first object with a shockwave, sparks and a green glow that fades.
+  - **Palm towards the camera:** the orb hits the screen with a green flash, and the glass cracks with green magic glowing in the cracks (fades after about 3 s).
+  - **Palm away from the camera:** the orb flies off into the distance, shrinking, and pops.
+
+The magic orb and Zeus use the same hand tracker and can be on at the same time, since the gestures are different. Both read your hand from the clean camera picture, so they work on top of any effect, for example `run.bat --effect supervillain --zeus --orb`.
 
 #### Your own mask (`custom-mask`)
 

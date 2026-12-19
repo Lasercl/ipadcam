@@ -22,6 +22,46 @@ import cv2
 import numpy as np
 
 
+def crack_lines(rng, xy, w, power):
+    """Broken-glass cracks: almost-straight rays from the impact point with
+    short side branches, broken rings between them, and a shattered centre."""
+    lines = []
+    n = int(9 + 6 * power)
+    size = w * (0.16 + 0.12 * power)
+    for i in range(n):
+        ang = (i + rng.random() * 0.7) / n * 2 * math.pi
+        length = size * rng.uniform(0.5, 1.2)
+        pts = [xy.copy()]
+        a, r = ang, 0.0
+        while r < length:                                 # straight pieces, small kinks
+            r += length * rng.uniform(0.15, 0.3)
+            a += rng.normal(0, 0.05)
+            pts.append(xy + np.float32([math.cos(a), math.sin(a)]) * r)
+            if rng.random() < 0.35:                        # a short branch
+                ba = a + rng.choice([-1, 1]) * rng.uniform(0.35, 0.8)
+                p0 = pts[-1]
+                lines.append(np.float32([p0, p0 + np.float32([math.cos(ba), math.sin(ba)]) * length * rng.uniform(0.1, 0.25)]))
+        lines.append(np.float32(pts))
+    for ring in (0.22, 0.45, 0.7):                         # broken rings between the rays
+        r = size * ring
+        for i in range(n):
+            if rng.random() < 0.5:
+                a0 = (i + rng.uniform(0, 0.3)) / n * 2 * math.pi
+                a1 = (i + rng.uniform(0.7, 1.0)) / n * 2 * math.pi
+                arc = [xy + np.float32([math.cos(t), math.sin(t)]) * r * rng.uniform(0.97, 1.03)
+                       for t in (a0, (a0 + a1) / 2, a1)]
+                lines.append(np.float32(arc))
+    for _ in range(int(14 + 10 * power)):                  # shattered centre
+        p0 = xy + rng.normal(0, size * 0.05, 2).astype(np.float32)
+        a = rng.random() * 2 * math.pi
+        lines.append(np.float32([p0, p0 + np.float32([math.cos(a), math.sin(a)]) * size * rng.uniform(0.03, 0.09)]))
+    return lines
+
+
+
+UNSET = object()     # "hand not read yet" (ZeusPower then reads it itself)
+
+
 class ZeusPower:
     W = 320                      # analysis width (optical flow)
     THROW_SPEED = 1.0            # frame-widths per second that counts as a throw
@@ -30,13 +70,21 @@ class ZeusPower:
 
     FULL_CHARGE = 1.2            # seconds of charging for a full-power bolt
 
-    def __init__(self, log=print, hand_path: str | None = None) -> None:
+    def __init__(self, log=print, hand_path: str | None = None, debug_path: str | None = None) -> None:
         self.log = log
+        self.debug = open(debug_path, "a", encoding="utf-8") if debug_path else None
+        if self.debug:
+            self.debug.write("\n# time  tracked presence | gun index reach folds(mid,ring,pinky) thumb"
+                             " | facing z short hand_px | gun_on charging\n")
         self.hand = None
         self.hand_failed = False
         if hand_path:
             self.attach_hand(hand_path)
         self.gun_since = None       # when the finger gun appeared
+        self.thumb_is_up = False
+        self.gun_score = 0          # debounce counter for the finger-gun pose
+        self.gun_on = False
+        self.last_tip = self.last_dir = None
         self.charge = None          # fingertip while aiming (for the charging sparks)
         self.prev: np.ndarray | None = None
         self.prev_t = 0.0
@@ -56,16 +104,23 @@ class ZeusPower:
 
     # ------------------------------------------------------------------ input
 
-    def update(self, img: np.ndarray, face_box=None) -> np.ndarray:
-        """Detect throws on `img` and draw all lightning onto a copy of it.
-        `face_box` = (x0, y0, x1, y1) in image pixels, ignored for throws."""
+    def update(self, img: np.ndarray, face_box=None, source: np.ndarray | None = None,
+               hand_lm=UNSET) -> np.ndarray:
+        """Draw all lightning onto a copy of `img`.
+        `source` is the clean camera picture the hand is read from (default:
+        `img`). Pass it when `img` already has another effect on it, so e.g.
+        the supervillain's own lightning doesn't confuse the hand tracker.
+        `face_box` = (x0, y0, x1, y1) in image pixels, ignored for throws.
+        `hand_lm`: hand landmarks already read from `source` (e.g. on another
+        thread at the same time as the other effect); None = no hand."""
         now = time.monotonic()
+        src = img if source is None or source.shape != img.shape else source
         h, w = img.shape[:2]
         s = self.W / w
-        small = cv2.resize(img, (self.W, max(16, int(h * s))), interpolation=cv2.INTER_AREA)
+        small = cv2.resize(src, (self.W, max(16, int(h * s))), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         if self.hand is not None:
-            self._gun(img, small, s, w, h, now)
+            self._gun(src, small, s, w, h, now, hand_lm)
         elif self.prev is not None and self.prev.shape == gray.shape:
             dt = max(1 / 120, min(0.2, now - self.prev_t))
             self._detect(gray, small, dt, s, face_box, w, h, now)
@@ -145,20 +200,46 @@ class ZeusPower:
             self.hand_failed = True
             self.log(f"Finger-gun tracking unavailable ({e}); throw your hand fast instead.")
 
-    def _gun(self, img, small, s, w, h, now) -> None:
+    def _gun(self, img, small, s, w, h, now, hand_lm=UNSET) -> None:
         """Finger gun with the thumb folded = charging (lightning gathers at the
         fingertip, growing the longer you charge). Lift the thumb = FIRE."""
         import hand_tracker
-        lm = self.hand.track(img)
+        lm = self.hand.track(img) if hand_lm is UNSET else hand_lm
         self.charge = None
-        if lm is None:
+        g = hand_tracker.finger_gun_3d(lm, self.hand.world) if lm is not None else None
+        if self.debug:
+            if g is None:
+                self.debug.write(f"{now:.2f} lost   {self.hand.last_flag:.2f}" + "\n")
+            else:
+                dbg = g.get("debug", {})
+                self.debug.write(f"{now:.2f} hand   {self.hand.last_flag:.2f} | gun={g['gun']:d} index={dbg.get('index', 0):d} "
+                                 f"reach={dbg.get('reach')} folds={[int(f) for f in dbg.get('folds', [])]} thumb={g['thumb']:.2f} "
+                                 f"| {g['facing']} z={dbg.get('z')} short={dbg.get('short')} hand_px={dbg.get('hand_px')} "
+                                 f"| on={self.gun_on:d} charging={self.gun_since is not None:d}" + "\n")
+            self.debug.flush()
+        # debounce: the gun switches on after 2 sure frames and only switches
+        # off after several frames without it (no flicker when unsure)
+        self.gun_score = min(8, self.gun_score + 1) if (g is not None and g["gun"]) else max(0, self.gun_score - 1)
+        if self.gun_score >= 2:
+            self.gun_on = True
+        elif self.gun_score == 0:
+            self.gun_on = False
+        if not self.gun_on:
             self.gun_since = None
+            self.thumb_is_up = False
             return
-        g = hand_tracker.finger_gun_3d(lm, self.hand.world)
-        gun, thumb_up, tip, d = g["gun"], g["thumb_up"], g["tip"], g["dir2d"]
-        if not gun:
-            self.gun_since = None
+        if g is None or lm is None:          # unsure this frame: keep the charge going
+            if self.gun_since is not None and self.last_tip is not None:
+                self.charge = (self.last_tip, self.last_dir, min(1.0, (now - self.gun_since) / self.FULL_CHARGE))
             return
+        tip, d = g["tip"], g["dir2d"]
+        self.last_tip, self.last_dir = tip, d
+        # thumb with hysteresis: lifts above THUMB_UP, folds below THUMB_DOWN
+        if self.thumb_is_up and g["thumb"] < hand_tracker.THUMB_DOWN:
+            self.thumb_is_up = False
+        elif not self.thumb_is_up and g["thumb"] > hand_tracker.THUMB_UP:
+            self.thumb_is_up = True
+        thumb_up = self.thumb_is_up
         # skip your own hand when looking for the target
         hull = cv2.convexHull((lm[:, :2] * s).astype(np.int32))
         region = np.zeros(small.shape[:2], np.uint8)
@@ -168,7 +249,7 @@ class ZeusPower:
             if self.gun_since is None:
                 self.gun_since = now
             self.charge = (tip, d, min(1.0, (now - self.gun_since) / self.FULL_CHARGE))
-        elif self.gun_since is not None:                    # thumb lifted: FIRE
+        elif self.gun_since is not None and g["gun"]:       # thumb lifted, pose still a gun: FIRE
             power = min(1.0, (now - self.gun_since) / self.FULL_CHARGE)
             self.gun_since = None
             if power > 0.1 and now - self.last_fire > 0.3:
@@ -226,40 +307,7 @@ class ZeusPower:
         return np.float32([np.clip(last[0], 0, sw - 1), np.clip(last[1], 0, sh - 1)])
 
     def _crack_lines(self, xy, w, power):
-        """Broken-glass cracks: almost-straight rays from the impact point with
-        short side branches, broken rings between them, and a shattered centre."""
-        lines = []
-        rng = self.rng
-        n = int(9 + 6 * power)
-        size = w * (0.16 + 0.12 * power)
-        for i in range(n):
-            ang = (i + rng.random() * 0.7) / n * 2 * math.pi
-            length = size * rng.uniform(0.5, 1.2)
-            pts = [xy.copy()]
-            a, r = ang, 0.0
-            while r < length:                                 # straight pieces, small kinks
-                r += length * rng.uniform(0.15, 0.3)
-                a += rng.normal(0, 0.05)
-                pts.append(xy + np.float32([math.cos(a), math.sin(a)]) * r)
-                if rng.random() < 0.35:                        # a short branch
-                    ba = a + rng.choice([-1, 1]) * rng.uniform(0.35, 0.8)
-                    p0 = pts[-1]
-                    lines.append(np.float32([p0, p0 + np.float32([math.cos(ba), math.sin(ba)]) * length * rng.uniform(0.1, 0.25)]))
-            lines.append(np.float32(pts))
-        for ring in (0.22, 0.45, 0.7):                         # broken rings between the rays
-            r = size * ring
-            for i in range(n):
-                if rng.random() < 0.5:
-                    a0 = (i + rng.uniform(0, 0.3)) / n * 2 * math.pi
-                    a1 = (i + rng.uniform(0.7, 1.0)) / n * 2 * math.pi
-                    arc = [xy + np.float32([math.cos(t), math.sin(t)]) * r * rng.uniform(0.97, 1.03)
-                           for t in (a0, (a0 + a1) / 2, a1)]
-                    lines.append(np.float32(arc))
-        for _ in range(int(14 + 10 * power)):                  # shattered centre
-            p0 = xy + rng.normal(0, size * 0.05, 2).astype(np.float32)
-            a = rng.random() * 2 * math.pi
-            lines.append(np.float32([p0, p0 + np.float32([math.cos(a), math.sin(a)]) * size * rng.uniform(0.03, 0.09)]))
-        return lines
+        return crack_lines(self.rng, xy, w, power)
 
     def _burst(self, xy, w, power: float = 1.0) -> None:
         n = int(40 + 90 * power)

@@ -31,7 +31,8 @@ HOTKEYS = """Hotkeys (in this console window, or in the preview window):
   c      capture the empty room in 3 s (for 'invisible' and 'ghost')
   , / .  custom mask smaller / bigger     ; / '  custom mask lower / higher
   k      change the cloak colour (hooded-cloak effect)
-  z      ZEUS on/off: throw your hand fast and lightning strikes (works with any effect)
+  z      ZEUS on/off: finger gun, lift your thumb = lightning (works with any effect)
+  o      MAGIC ORB on/off: open hand = green orb, fold thumb in (4 fingers) = throw, fist = at camera
   f / g  next / previous filter    0  filters off      1-9  filter by number
   b / n  darker / brighter         a / d  cooler / warmer
   [ / ]  less / more smoothing     - / =  zoom out / in
@@ -235,6 +236,12 @@ def parse_args(argv=None):
     ap.add_argument("--list-effects", action="store_true", help="list all effects and exit")
     ap.add_argument("--zeus", action="store_true",
                     help="Zeus lightning: throw your hand and a bolt strikes (combine with any --effect)")
+    ap.add_argument("--orb", action="store_true",
+                    help="green magic orb: open hand = charge, 4 fingers = throw, fist = at the camera (combine with any --effect)")
+    ap.add_argument("--zeus-clear-hand", action="store_true",
+                    help="keep other effects' lightning (e.g. supervillain aura) off the Zeus hand")
+    ap.add_argument("--zeus-debug", action="store_true",
+                    help="write finger-gun measurements (numbers only, no images) to zeus_debug.log")
     ap.add_argument("--cloak-color", choices=["green", "black", "purple", "red", "blue"], default="green",
                     help="colour for the 'hooded-cloak' effect")
     ap.add_argument("--mask", default=None, help="your own mask image (PNG with transparency) for 'custom-mask'")
@@ -251,6 +258,10 @@ def handle_key(key: int, engine: FilterEngine, state: dict, effects: EffectEngin
     before = engine.settings
     if ch in ("q", "\x1b"):
         return False
+    if effects is not None and ch == "o":
+        log("Magic orb: " + ("ON - open your hand!" if effects.toggle_orb() else "off"))
+        state["dirty"] = True
+        return True
     if effects is not None and ch == "z":
         log("Zeus lightning: " + ("ON - throw your hand fast!" if effects.toggle_zeus() else "off"))
         state["dirty"] = True
@@ -350,8 +361,15 @@ def main(argv=None) -> int:
                            mask=args.mask, mask_scale=args.mask_scale, mask_up=args.mask_up,
                            cloak_color=args.cloak_color)
     state = {"mirror": args.mirror, "dirty": False}
+    effects.zeus_clear_hand = args.zeus_clear_hand
+    if args.zeus_debug:
+        import os
+        effects.zeus_debug = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zeus_debug.log")
+        log(f"Zeus diagnostics -> {effects.zeus_debug}")
     if args.zeus:
         effects.toggle_zeus()
+    if args.orb:
+        effects.toggle_orb()
     log(f"Effect: {effects.describe()}" + ("  + ZEUS lightning" if effects.zeus_on else ""))
     log(f"Filter: {engine.describe()}")
     print(HOTKEYS, flush=True)
